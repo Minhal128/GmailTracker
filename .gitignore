@@ -3,3 +3,8 @@ __pycache__/
 *.joblib
 data/
 !backend/text_model.joblib
+.claude/launch.json
+.playwright-mcp/
+dashboard/node_modules/
+config.bat
+node_modules

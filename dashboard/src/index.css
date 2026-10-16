@@ -1,0 +1,39 @@
+@import "tailwindcss";
+
+/* One accent (acid lime) for brand and interaction. Risk levels are state colors, not accents.
+   Shape rule: every surface is square (radius 0); only live/status dots are round. */
+@theme {
+  --font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, monospace;
+
+  --color-bg: #f2f3f5;
+  --color-panel: #fafafb;
+  --color-line: #d9dbe0;
+  --color-ink: #15161a;
+  --color-muted: #5b5e66;
+  --color-accent: #c8f560;
+  --color-accent-ink: #3d6600;
+  --color-low: #5b5e66;
+  --color-medium: #9a5800;
+  --color-high: #c2410c;
+  --color-critical: #be123c;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-bg: #0b0c0e;
+    --color-panel: #121316;
+    --color-line: #24262b;
+    --color-ink: #ececee;
+    --color-muted: #8d9099;
+    --color-accent-ink: #c8f560;
+    --color-low: #8d9099;
+    --color-medium: #f5a524;
+    --color-high: #ff7a45;
+    --color-critical: #ff4d6d;
+  }
+}
+
+body {
+  background: var(--color-bg);
+}

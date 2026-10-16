@@ -17,6 +17,8 @@ backend/
   data.py        Enron + Nazario loaders          text_model.py  4-model NLP comparison -> text_model.joblib
   train.py       risk model on company scenarios  evaluate.py    objectives 2, 4, 5 -> reports/
   seed.py        demo baseline + simulated login  test_app.py    the proposal's 5 scenarios end to end
+  static/        built admin dashboard (committed, so the server needs no Node)
+dashboard/     admin dashboard source: React 19 + Vite + Tailwind v4 + Motion + Phosphor icons
 reports/       generated results: text_models.md, evaluation.md
 ```
 
@@ -47,6 +49,8 @@ ngrok http 8000          # Apps Script cannot call localhost
 ```
 
 Dashboard: open `<backend URL>/dashboard`, user `admin`, password = `ADMIN_PASSWORD`. Without that env var it stays locked.
+Change the dashboard: `cd dashboard && npm install && npm run dev` (live reload, uses the backend on :8000), then
+`npm run build` (writes `backend/static/`, commit it).
 `DATABASE_URL` defaults to SQLite (`bec.db`); set the Postgres URL in production.
 
 ## Add-on (test deployment, normal @gmail.com)

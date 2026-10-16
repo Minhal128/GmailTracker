@@ -7,8 +7,9 @@ from pathlib import Path
 
 import joblib
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import JSON, DateTime, String, Text, UniqueConstraint, create_engine, func, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
@@ -17,6 +18,8 @@ import engine
 import nlp
 from company import CHAIN_WINDOW, COMPANY_DOMAIN
 
+import utils.transport
+import utils.session
 URL = os.environ.get("DATABASE_URL", "sqlite:///bec.db").replace("postgresql://", "postgresql+psycopg://", 1)
 db = create_engine(URL)
 API_KEY = os.environ["API_KEY"]
@@ -190,9 +193,16 @@ def admin(c: HTTPBasicCredentials = Depends(basic)):
         raise HTTPException(401, "admin login required", headers={"WWW-Authenticate": "Basic"})
 
 
-@app.get("/dashboard", response_class=HTMLResponse, dependencies=[Depends(admin)])
+STATIC = Path(__file__).with_name("static")  # React build output of ../dashboard (npm run build)
+
+
+@app.get("/dashboard", dependencies=[Depends(admin)])
 def dashboard():
-    return Path(__file__).with_name("dashboard.html").read_text(encoding="utf-8")
+    return FileResponse(STATIC / "index.html")
+
+
+# JS/CSS bundles only; every piece of data still comes from /admin/data behind the password.
+app.mount("/dashboard/assets", StaticFiles(directory=STATIC / "assets", check_dir=False), name="assets")
 
 
 @app.get("/admin/data", dependencies=[Depends(admin)])
