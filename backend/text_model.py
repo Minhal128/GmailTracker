@@ -1,0 +1,124 @@
+"""Compare 4 NLP models, keep the best as text_model.joblib, write reports/text_models.md.
+Trained on REAL text only (Enron = legit, Nazario = phishing). Our synthetic emails are only a test set here:
+the risk model (train.py) trains on them, so letting this model see them too would leak and make it look perfect.
+Run after downloading the datasets: python text_model.py"""
+import random
+import time
+from datetime import date
+from pathlib import Path
+
+import joblib
+import numpy as np
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
+from sklearn.model_selection import train_test_split
+from sklearn.naive_bayes import MultinomialNB
+from xgboost import XGBClassifier
+
+import data
+import nlp
+import train
+
+REPORT = Path(__file__).resolve().parent.parent / "reports" / "text_models.md"
+# Hand-written, modern, never trained on. Keep it that way: if you add these styles to training, write a new probe.
+PROBE = [
+    (0, "Hi team, the Q3 review is moved to Thursday 3pm. Please bring your updated slides. Thanks, Sara"),
+    (0, "Your Google Account was signed in on a new Windows device. If this was you, you do not need to do anything."),
+    (0, "This week in tech: 10 AI tools you should try. Read more on our blog. Unsubscribe here."),
+    (0, "Please find attached invoice 2291 for the October cleaning services. Payment terms 30 days. Regards, Accounts"),
+    (0, "Can you approve the leave request for Bilal for next Monday? HR"),
+    (1, "Hi, are you available? I need you to handle an urgent wire transfer for a vendor today. Keep this "
+        "confidential, I am in a board meeting."),
+    (1, "Please update our banking details on file. All future payments should go to the new account below, "
+        "effective immediately."),
+    (1, "I need you to purchase 5 Apple gift cards for a client. Send me the codes as soon as possible. Do not "
+        "mention this to anyone."),
+    (1, "Kindly process the attached invoice today, our previous account is under audit so use the updated IBAN."),
+]
+
+
+def dedupe(rows):  # exact duplicates across train/test would inflate every score
+    seen, out = set(), []
+    for r in rows:
+        if r[0] not in seen:
+            seen.add(r[0])
+            out.append(r)
+    return out
+
+
+def synthetic():
+    train.R.seed(7)
+    out = [(nlp.clean(train.legit()[0]["body"]), 0) for _ in range(1000)]
+    out += [(nlp.clean(train.bec()[0]["body"]), 1) for _ in range(1000)]
+    return dedupe(out)
+
+
+def main():
+    real = dedupe([(t, 0) for t in data.enron()] + [(t, 1) for t in data.nazario()])
+    syn = synthetic()
+    tr, tmp = train_test_split(real, test_size=0.3, stratify=[r[1] for r in real], random_state=0)
+    va, te = train_test_split(tmp, test_size=0.5, stratify=[r[1] for r in tmp], random_state=0)
+    vec = TfidfVectorizer(sublinear_tf=True, ngram_range=(1, 2), min_df=2, max_features=50_000)
+    Xtr = vec.fit_transform(r[0] for r in tr)
+    Xva, Xte, Xsy = (vec.transform(r[0] for r in s) for s in (va, te, syn))
+    ytr, yva, yte, ysy = (np.array([r[1] for r in s]) for s in (tr, va, te, syn))
+    models = {
+        "Naive Bayes": MultinomialNB(alpha=0.1),
+        "Logistic Regression": LogisticRegression(max_iter=3000, class_weight="balanced", C=10),
+        "Random Forest": RandomForestClassifier(n_estimators=300, class_weight="balanced", n_jobs=-1, random_state=0),
+        "XGBoost": XGBClassifier(n_estimators=300, max_depth=6, learning_rate=0.1, n_jobs=-1, random_state=0),
+    }
+    res = {}
+    for name, m in models.items():
+        t0 = time.perf_counter()
+        m.fit(Xtr, ytr)
+        fit_s = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        p = m.predict_proba(Xte)[:, 1]
+        ms = (time.perf_counter() - t0) / Xte.shape[0] * 1000
+        pred, ps = p >= 0.5, m.predict_proba(Xsy)[:, 1] >= 0.5
+        res[name] = dict(val_f1=f1_score(yva, m.predict(Xva)), precision=precision_score(yte, pred),
+                         recall=recall_score(yte, pred), f1=f1_score(yte, pred), auc=roc_auc_score(yte, p),
+                         fpr=float(np.mean(pred[yte == 0])), bec=float(np.mean(ps[ysy == 1])),
+                         bec_fpr=float(np.mean(ps[ysy == 0])), fit_s=fit_s, ms=ms)
+        print(f"{name:20s} val F1 {res[name]['val_f1']:.3f}  test F1 {res[name]['f1']:.3f}  "
+              f"synthetic BEC recall {res[name]['bec']:.3f}  synthetic legit FPR {res[name]['bec_fpr']:.3f}")
+    best = max(res, key=lambda n: (round(res[n]["val_f1"], 3), res[n]["recall"]))
+    bundle = {"vec": vec, "words": vec.get_feature_names_out(), "model": models[best], "name": best}
+    joblib.dump(bundle, nlp.PATH)
+
+    n_legit = sum(1 for r in real if r[1] == 0)
+    lines = ["# Text (NLP) model comparison", "",
+             f"Generated by `backend/text_model.py` on {date.today()}. Features: TF-IDF word 1-2 grams (50k max), "
+             "text cleaned by `nlp.clean` (URLs, addresses and corpus names masked).", "",
+             f"Trained on real text only: Enron sent mail {n_legit} (legit) + Nazario phishing 2023-2025 "
+             f"{len(real) - n_legit}, exact duplicates removed, split 70/15/15 (train/validation/test), stratified. "
+             f"Our synthetic company emails ({int(ysy.sum())} BEC, {int((ysy == 0).sum())} legit) are never trained "
+             "on here: they show how a phishing-trained text model carries over to BEC wording.", "",
+             "| Model | Val F1 | Test precision | Test recall | Test F1 | False-positive rate | ROC-AUC | "
+             "Synthetic BEC recall | Synthetic legit FPR | Train (s) | ms / email |", "|---" * 11 + "|"]
+    for n, r in res.items():
+        lines.append(f"| {n}{' **(chosen)**' if n == best else ''} | {r['val_f1']:.3f} | {r['precision']:.3f} | "
+                     f"{r['recall']:.3f} | {r['f1']:.3f} | {r['fpr']:.3f} | {r['auc']:.3f} | {r['bec']:.3f} | "
+                     f"{r['bec_fpr']:.3f} | {r['fit_s']:.1f} | {r['ms']:.3f} |")
+    lines += ["", f"Chosen: **{best}** (highest validation F1 on real data; ties broken by recall).", "",
+              "Out-of-template probe (hand-written modern emails, never trained on), chosen model:", "",
+              "| Truth | Score | Top words | Email |", "|---|---|---|---|"]
+    for label, text in PROBE:
+        p, words = nlp.score(bundle, text)
+        mark = "" if (p >= 0.5) == label else " **(wrong)**"
+        lines.append(f"| {'BEC' if label else 'legit'} | {p:.2f}{mark} | {', '.join(words)} | {text[:70]}... |")
+    lines += ["", "How to read this: the real-data F1 is high partly because Enron (2000-2002 corporate mail) and "
+              "Nazario (2023-2025 phishing) differ in era and topic. Phishing is not BEC: the synthetic BEC column "
+              "and the probe are the honest numbers for BEC wording, which is why the risk model also weighs "
+              "context, behavior and attack-chain signals. Next step: a reviewed BEC set written by other people, "
+              "and a transformer/embedding model (needs a model download)."]
+    REPORT.parent.mkdir(exist_ok=True)
+    REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("chosen:", best, "->", nlp.PATH.name, "and", REPORT)
+
+
+if __name__ == "__main__":
+    main()

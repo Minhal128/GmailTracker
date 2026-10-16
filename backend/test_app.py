@@ -6,7 +6,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 os.environ["API_KEY"] = "test-key"
+os.environ["ADMIN_PASSWORD"] = "test-admin"
 os.environ["DATABASE_URL"] = f"sqlite:///{tempfile.mkdtemp()}/test.db"
+assert Path(__file__).with_name("text_model.joblib").exists(), "run text_model.py first (needs the datasets)"
 if not Path(__file__).with_name("model.joblib").exists():
     import train
     train.main()
@@ -57,4 +59,12 @@ ids = {a["id"] for a in c.get("/alerts").json()}
 assert len(ids) == 4, ids  # 2, 3, 5 (high/critical) + 1 (reported)
 # no key -> rejected
 assert TestClient(app.app).post("/report", json={}).status_code == 401
+# admin dashboard: locked without the password, shows both chains with it
+assert TestClient(app.app).get("/dashboard").status_code == 401
+assert c.get("/dashboard", auth=("admin", "wrong")).status_code == 401
+assert c.get("/dashboard", auth=("admin", "test-admin")).status_code == 200
+d = c.get("/admin/data", auth=("admin", "test-admin")).json()
+chains = {ch["key"]: ch["steps"] for ch in d["chains"]}
+assert chains["ceo@company.com"][0] == "Suspicious login" and "cornpany.com" in chains, chains
+assert d["counts"].get("critical", 0) + d["counts"].get("high", 0) == 3, d["counts"]
 print("all checks passed")

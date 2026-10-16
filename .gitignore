@@ -2,3 +2,4 @@ __pycache__/
 *.db
 *.joblib
 data/
+!backend/text_model.joblib

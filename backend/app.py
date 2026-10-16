@@ -1,21 +1,27 @@
-"""BEC-Guard AI backend. Run: uvicorn app:app --reload   (env: API_KEY required, DATABASE_URL optional)"""
+"""BEC-Guard AI backend. Run: uvicorn app:app --reload
+Env: API_KEY (required, shared with the add-on), ADMIN_PASSWORD (enables /dashboard), DATABASE_URL (optional)."""
 import hmac
 import os
 from datetime import datetime, timezone
 from pathlib import Path
 
 import joblib
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
+from fastapi.responses import HTMLResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
-from sqlalchemy import JSON, DateTime, String, Text, UniqueConstraint, create_engine, select
+from sqlalchemy import JSON, DateTime, String, Text, UniqueConstraint, create_engine, func, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 import engine
-from company import CHAIN_WINDOW
+import nlp
+from company import CHAIN_WINDOW, COMPANY_DOMAIN
 
 URL = os.environ.get("DATABASE_URL", "sqlite:///bec.db").replace("postgresql://", "postgresql+psycopg://", 1)
 db = create_engine(URL)
 API_KEY = os.environ["API_KEY"]
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")  # empty = dashboard locked
+TEXT = joblib.load(nlp.PATH)
 MODEL = joblib.load(Path(__file__).with_name("model.joblib"))
 assert MODEL["features"] == engine.FEATURES, "model.joblib is stale, run: python train.py"
 
@@ -80,7 +86,8 @@ def auth(x_api_key: str = Header("")):
         raise HTTPException(401, "bad api key")
 
 
-app = FastAPI(title="BEC-Guard AI", dependencies=[Depends(auth)])
+app = FastAPI(title="BEC-Guard AI")
+api = APIRouter(dependencies=[Depends(auth)])  # the add-on's endpoints
 
 
 class Mail(BaseModel):
@@ -107,7 +114,7 @@ def out(a):
             **{k: a.result[k] for k in ("reasons", "chain", "action")}}
 
 
-@app.post("/analyze")
+@api.post("/analyze")
 def analyze(m: Mail):
     if m.date.tzinfo is None:
         raise HTTPException(422, "date must include a timezone")
@@ -121,7 +128,7 @@ def analyze(m: Mail):
         rows = s.scalars(select(Event).where(Event.ts >= naive_utc(m.date - CHAIN_WINDOW),
                                              Event.ts <= naive_utc(m.date)))
         events = [(aware(e.ts), e.entity, e.domain, e.kind) for e in rows]
-        x, info = engine.extract(m.model_dump(), contacts, events)
+        x, info = engine.extract(m.model_dump(), contacts, events, TEXT)
         r = engine.score(MODEL, x, info)
         a = Analysis(ts=naive_utc(datetime.now(timezone.utc)), user=m.user, employee=info["employee"],
                      message_id=m.message_id, sender=info["sender"], subject=m.subject, body=m.body,
@@ -142,7 +149,7 @@ def analyze(m: Mail):
         return out(a)
 
 
-@app.post("/report")
+@api.post("/report")
 def report(r: Report):
     with Session(db) as s:
         a = find(s, r.user, r.message_id)
@@ -156,11 +163,48 @@ def report(r: Report):
     return {"ok": True}
 
 
-@app.get("/alerts")
-def alerts(limit: int = 100):
+def row(a):
+    return {"id": a.id, "ts": a.ts, "employee": a.employee, "sender": a.sender, "subject": a.subject, **out(a)}
+
+
+def alert_rows(s, limit):
     """Saved alerts for review: High/Critical results and anything a user reported."""
+    return [row(a) for a in s.scalars(select(Analysis).where(Analysis.level.in_(["high", "critical"]) | Analysis.reported)
+                                      .order_by(Analysis.id.desc()).limit(min(limit, 500)))]
+
+
+@api.get("/alerts")
+def alerts(limit: int = 100):
     with Session(db) as s:
-        rows = s.scalars(select(Analysis).where(Analysis.level.in_(["high", "critical"]) | Analysis.reported)
-                         .order_by(Analysis.id.desc()).limit(min(limit, 500)))
-        return [{"id": a.id, "ts": a.ts, "employee": a.employee, "sender": a.sender, "subject": a.subject,
-                 **out(a)} for a in rows]
+        return alert_rows(s, limit)
+
+
+app.include_router(api)
+basic = HTTPBasic()
+
+
+def admin(c: HTTPBasicCredentials = Depends(basic)):
+    ok = hmac.compare_digest(c.username.encode(), b"admin") & hmac.compare_digest(c.password.encode(),
+                                                                                  ADMIN_PASSWORD.encode())
+    if not (ADMIN_PASSWORD and ok):
+        raise HTTPException(401, "admin login required", headers={"WWW-Authenticate": "Basic"})
+
+
+@app.get("/dashboard", response_class=HTMLResponse, dependencies=[Depends(admin)])
+def dashboard():
+    return Path(__file__).with_name("dashboard.html").read_text(encoding="utf-8")
+
+
+@app.get("/admin/data", dependencies=[Depends(admin)])
+def admin_data():
+    with Session(db) as s:
+        counts = dict(s.execute(select(Analysis.level, func.count()).group_by(Analysis.level)).all())
+        recent = [row(a) for a in s.scalars(select(Analysis).order_by(Analysis.id.desc()).limit(50))]
+        groups = {}  # same rule as engine.extract: outside senders link by domain, colleagues by address
+        since = naive_utc(datetime.now(timezone.utc) - CHAIN_WINDOW)
+        for e in s.scalars(select(Event).where(Event.ts >= since).order_by(Event.ts)):
+            groups.setdefault(e.domain if e.domain != COMPANY_DOMAIN else e.entity, []).append(e)
+        chains = [{"key": k, "last": v[-1].ts, "employees": sorted({e.employee for e in v}),
+                   "steps": [engine.LABELS[e.kind] for e in v]} for k, v in groups.items() if len(v) > 1]
+        return {"counts": counts, "alerts": alert_rows(s, 50), "recent": recent,
+                "chains": sorted(chains, key=lambda c: c["last"], reverse=True)}

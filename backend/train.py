@@ -1,7 +1,6 @@
-"""Synthetic BEC / legit dataset -> features (same code path as production) -> LogisticRegression -> model.joblib.
-Run: python train.py
-ponytail: synthetic templates only. Member 2 adds Enron (legit) + public phishing + reviewed BEC, and compares
-LogReg / RandomForest / XGBoost / embeddings here, as the proposal requires."""
+"""Risk model: synthetic company scenarios -> all features (same code path as production, including the
+text model's score) -> LogisticRegression -> model.joblib. Run after text_model.py: python train.py
+The text model learns wording from real corpora; this model learns how much each signal adds to the risk."""
 import random
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -13,6 +12,7 @@ from sklearn.metrics import classification_report, confusion_matrix
 from sklearn.model_selection import train_test_split
 
 import engine
+import nlp
 from company import BASELINE, PEOPLE, PKT
 
 R = random.Random(42)
@@ -26,6 +26,8 @@ FAKE_COMPANY = ["cornpany.com", "c0mpany.com", "companny.com", "company-pk.com",
 FAKE_SUPPLIER = ["abc-suppiies.com", "abc-supplies.co", "abcsupplies.com", "abc-supp1ies.com",
                  "xyz-trader.com", "pqr-logistic.com"]
 NEW_VENDORS = ["sunrise-print.pk", "metro-events.pk", "alpha-it.com", "greenleaf-catering.pk"]
+BEC_KINDS = ["ceo_lookalike", "supplier_lookalike", "free_mail", "compromised", "vendor_bank_change", "credential",
+             "hr_data"]
 
 
 def when(off_p):
@@ -80,10 +82,10 @@ def legit():
     return mail(to, fmt(s), f"{R.choice(ROUTINE)} {maybe(0.2, R.choice(URGENT))}", 0.15), events
 
 
-def bec():
+def bec(kind=None):
     to = R.choice(["ahmed@company.com", "ahmed@company.com", "finance@company.com", "bilal@company.com"])
     amt = R.randint(300, 2000) * 1000
-    kind = R.choice(["ceo_lookalike", "supplier_lookalike", "free_mail", "compromised", "credential", "hr_data"])
+    kind = kind or R.choice(BEC_KINDS)
     ceo = PEOPLE["ceo@company.com"][0]
     if kind == "ceo_lookalike":
         d = R.choice(FAKE_COMPANY)
@@ -100,6 +102,15 @@ def bec():
         return mail(to, f"{ceo} <imran.sheikh.office{R.randint(1, 99)}@gmail.com>", R.choice([
             f"Are you at your desk? I need a payment of Rs. {amt:,} done. {R.choice(SECRET)}",
             f"I need a quick favour. {R.choice(URGENT)} {maybe(0.6, R.choice(SECRET))}"]), 0.4), []
+    if kind == "vendor_bank_change":  # real supplier mailbox taken over: calm wording, normal amount, no urgency
+        s = R.choice([a for a, (_, role) in PEOPLE.items() if role == "supplier"])
+        n, small = R.randint(100, 999), R.randint(20, 150) * 1000
+        return mail(R.choice(["ahmed@company.com", "finance@company.com"]), fmt(s), R.choice([
+            f"Please note our new bank account for future payments: IBAN PK36MEZN000000{R.randint(10**9, 10**10)}. "
+            "Kindly update your records.",
+            f"We have changed our bank. From this month please send the payment for invoice #{n} (Rs. {small:,}) "
+            "to the account below.",
+            f"Our account details have been updated. Please use the attached details for invoice #{n}."]), 0.1), []
     if kind == "compromised":
         s = R.choice(["ceo@company.com", "accounts@abc-supplies.com"])
         ago = timedelta(days=R.randint(1, 6))
@@ -116,12 +127,13 @@ def bec():
 
 
 def dataset(n=1500):
+    text = joblib.load(nlp.PATH)
     X, y = [], []
     for i in range(n):
         label = i % 2
         m, events = bec() if label else legit()
         contacts = {s: set(t) for s, t in BASELINE.get(m["user"], {}).items()}
-        x, _ = engine.extract(m, contacts, events)
+        x, _ = engine.extract(m, contacts, events, text)
         X.append([x[f] for f in engine.FEATURES])
         y.append(label)
     return X, y

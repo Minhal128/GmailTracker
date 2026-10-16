@@ -6,17 +6,21 @@ from email.utils import parseaddr
 
 import numpy as np
 
+import nlp
+
 from company import (CHAIN_WINDOW, COMPANY_DOMAIN, DEFAULT_EMPLOYEE, KNOWN_DOMAINS, NORMAL_PAYMENT, PEOPLE, PKT,
                      TESTERS, WORK_HOURS)
 
 FEATURES = ["new_sender", "lookalike_domain", "display_name_spoof", "reply_to_mismatch", "off_hours",
             "payment_request", "bank_change", "urgency", "secrecy", "credential_request",
-            "amount_above_normal", "unusual_request_for_sender", "payment_to_non_finance", "prior_events"]
+            "amount_above_normal", "unusual_request_for_sender", "payment_to_non_finance", "prior_events",
+            "text_model"]
 
-# ponytail: keyword lexicons are the v1 NLP layer; swap in a trained text model (TF-IDF/embeddings) later
+# Keyword lexicons give readable reasons; the trained text model (nlp.py) scores the wording as a whole.
 LEXICON = {k: re.compile(v, re.I) for k, v in {
-    "payment_request": r"\b(transfer|wire|payment|pay|remit|funds|invoice)\b",
-    "bank_change": r"\b(new|updated|changed|different)\s+(bank\s+)?(account|iban|bank details)\b|\biban\b",
+    "payment_request": r"\b(transfer|wire|payment|pay|remit|fund|invoice)s?\b",
+    "bank_change": r"\b(new|updated|changed|different)\s+(bank\s+)?(account|iban|bank details)\b|\biban\b"
+                   r"|\b(account|bank) details (have|has) (been )?(changed|updated)\b|\bchanged our bank\b",
     "urgency": r"\b(urgent(ly)?|asap|immediately|right away|today|within the hour|end of day)\b",
     "secrecy": r"\b(confidential|do not call|don'?t call|between us|do not tell|don'?t tell|discreet|can'?t talk)\b",
     "credential_request": r"\b(password|passcode|otp|login details|sign[- ]in|verify your account|credentials)\b",
@@ -40,6 +44,7 @@ REASONS = {
     "unusual_request_for_sender": "This sender has never sent you a {request_type} request before",
     "payment_to_non_finance": "Payment requests normally go to the finance manager",
     "prior_events": "Linked to {n_prior} earlier suspicious event(s)",
+    "text_model": "Wording resembles the phishing/BEC emails the model learned from ({text_pct}%{text_words})",
 }
 LABELS = {"suspicious_login": "Suspicious login", "new_sender": "New sender", "impersonation": "Impersonation",
           "payment": "Payment request", "bank_change": "Bank-detail change", "credential": "Credential request",
@@ -72,19 +77,27 @@ def _norm(d):
 
 
 def lookalike(domain):
-    if domain in KNOWN_DOMAINS:
+    if any(domain == k or domain.endswith("." + k) for k in KNOWN_DOMAINS):  # ours, or our own subdomain
         return None
-    return next((k for k in KNOWN_DOMAINS if SequenceMatcher(None, _norm(domain), _norm(k)).ratio() >= 0.85), None)
+    name = _norm(domain.rsplit(".", 1)[0])  # without the TLD, so company.net / company.com.pk are caught
+    for k in KNOWN_DOMAINS:
+        kn = _norm(k.rsplit(".", 1)[0])
+        # ponytail: "contains our name" also flags e.g. mycompany.com; whitelist real partners here if that bites
+        if kn in name or max(SequenceMatcher(None, name, kn).ratio(),
+                             SequenceMatcher(None, _norm(domain), _norm(k)).ratio()) >= 0.85:
+            return k
+    return None
 
 
 def amount(text):
     return max((int(v) for v in (re.sub(r"\D", "", a or b) for a, b in AMOUNT.findall(text)) if v), default=0)
 
 
-def extract(mail, contacts, events):
+def extract(mail, contacts, events, text_model):
     """mail: user, sender (raw From header), reply_to, subject, body, date (aware datetime).
     contacts: {sender address: set of request types} this employee normally receives.
     events: [(ts, entity, domain, kind)] around the email's date.
+    text_model: the bundle text_model.py saved (TF-IDF + classifier).
     Returns (feature dict, info dict used for reasons and for saving events)."""
     employee = employee_of(mail["user"])
     display, raw_addr = parseaddr(mail["sender"])
@@ -103,6 +116,7 @@ def extract(mail, contacts, events):
     prior = sorted(e for e in events if at - CHAIN_WINDOW <= e[0] <= at
                    and (e[1] in (employee, sender) or (external and e[2] == domain)))
     known = sender in contacts
+    p_text, words = nlp.score(text_model, text)
 
     x = {
         "new_sender": not known,
@@ -116,13 +130,15 @@ def extract(mail, contacts, events):
         "payment_to_non_finance": request_type in ("payment", "bank_change")
                                   and PEOPLE.get(employee, ("", "employee"))[1] != "finance",
         "prior_events": min(len(prior), 3),
+        "text_model": p_text,
     }
     kinds = (["new_sender"] * x["new_sender"] + ["impersonation"] * (x["lookalike_domain"] or x["display_name_spoof"])
              + [request_type] * (request_type != "general"))
     info = dict(employee=employee, sender=sender, domain=domain, display=display, reply_to=reply_to,
                 request_type=request_type.replace("_", "-"), kind=request_type, kinds=kinds,
                 lookalike_of=lookalike(domain), spoof_of=spoof_of, time=local.strftime("%I:%M %p"),
-                amount=amt, lo=NORMAL_PAYMENT[0], hi=NORMAL_PAYMENT[1], n_prior=len(prior),
+                amount=amt, lo=NORMAL_PAYMENT[0], hi=NORMAL_PAYMENT[1], n_prior=len(prior), linked=prior,
+                text_pct=round(p_text * 100), text_words=f"; key words: {', '.join(words)}" if words else "",
                 chain=[LABELS[e[3]] for e in prior] + [LABELS[k] for k in kinds])
     return {k: float(v) for k, v in x.items()}, info
 
