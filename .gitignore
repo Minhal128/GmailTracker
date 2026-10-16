@@ -1,0 +1,6 @@
+__pycache__/
+*.db
+*.joblib
+data/
+config.bat
+node_modules
