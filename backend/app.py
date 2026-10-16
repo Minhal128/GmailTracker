@@ -11,6 +11,7 @@ from sqlalchemy import JSON, DateTime, String, Text, UniqueConstraint, create_en
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 import engine
+from company import CHAIN_WINDOW
 
 URL = os.environ.get("DATABASE_URL", "sqlite:///bec.db").replace("postgresql://", "postgresql+psycopg://", 1)
 db = create_engine(URL)
@@ -19,24 +20,55 @@ MODEL = joblib.load(Path(__file__).with_name("model.joblib"))
 assert MODEL["features"] == engine.FEATURES, "model.joblib is stale, run: python train.py"
 
 
+def naive_utc(dt):  # ponytail: store naive UTC so SQLite and Postgres behave the same
+    return dt.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def aware(dt):
+    return dt.replace(tzinfo=timezone.utc)
+
+
 class Base(DeclarativeBase):
     pass
+
+
+class Contact(Base):  # behavior baseline: who normally sends this employee which request types
+    __tablename__ = "contacts"
+    __table_args__ = (UniqueConstraint("employee", "sender", "request_type"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    employee: Mapped[str] = mapped_column(String(320), index=True)
+    sender: Mapped[str] = mapped_column(String(320))
+    request_type: Mapped[str] = mapped_column(String(32))
+    n: Mapped[int] = mapped_column(default=1)
+
+
+class Event(Base):  # attack-chain events: suspicious_login, new_sender, impersonation, payment, ..., reported
+    __tablename__ = "events"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    ts: Mapped[datetime] = mapped_column(DateTime, index=True)
+    employee: Mapped[str] = mapped_column(String(320))
+    entity: Mapped[str] = mapped_column(String(320))
+    domain: Mapped[str] = mapped_column(String(255))
+    kind: Mapped[str] = mapped_column(String(32))
+    analysis_id: Mapped[int | None]
 
 
 class Analysis(Base):
     __tablename__ = "analyses"
     __table_args__ = (UniqueConstraint("user", "message_id"),)
     id: Mapped[int] = mapped_column(primary_key=True)
-    ts: Mapped[datetime] = mapped_column(DateTime)  # naive UTC
+    ts: Mapped[datetime] = mapped_column(DateTime)
     user: Mapped[str] = mapped_column(String(320))
+    employee: Mapped[str] = mapped_column(String(320))
     message_id: Mapped[str] = mapped_column(String(200))
     sender: Mapped[str] = mapped_column(String(320))
     subject: Mapped[str] = mapped_column(Text)
     body: Mapped[str] = mapped_column(Text)  # client asked to keep full bodies; the proposal (5.3) says not to
     score: Mapped[int]
     level: Mapped[str] = mapped_column(String(16))
-    result: Mapped[dict] = mapped_column(JSON)  # reasons, action, SHAP values
+    result: Mapped[dict] = mapped_column(JSON)  # reasons, chain, action, SHAP values
     features: Mapped[dict] = mapped_column(JSON)
+    reported: Mapped[bool] = mapped_column(default=False)
 
 
 Base.metadata.create_all(db)
@@ -58,23 +90,77 @@ class Mail(BaseModel):
     reply_to: str = Field("", max_length=500)
     subject: str = Field("", max_length=1000)
     body: str = Field("", max_length=100_000)
+    date: datetime
+
+
+class Report(BaseModel):
+    user: str = Field(max_length=320)
+    message_id: str = Field(max_length=200)
+
+
+def find(s, user, message_id):
+    return s.scalar(select(Analysis).where(Analysis.user == user, Analysis.message_id == message_id))
 
 
 def out(a):
-    return {"score": a.score, "level": a.level, "reasons": a.result["reasons"], "action": a.result["action"]}
+    return {"score": a.score, "level": a.level, "reported": a.reported,
+            **{k: a.result[k] for k in ("reasons", "chain", "action")}}
 
 
 @app.post("/analyze")
 def analyze(m: Mail):
+    if m.date.tzinfo is None:
+        raise HTTPException(422, "date must include a timezone")
     with Session(db) as s:
-        old = s.scalar(select(Analysis).where(Analysis.user == m.user, Analysis.message_id == m.message_id))
-        if old:  # same email opened again -> same answer
+        if old := find(s, m.user, m.message_id):  # same email opened again -> same answer
             return out(old)
-        x, info = engine.extract(m.model_dump())
+        contacts = {}
+        for c in s.scalars(select(Contact).where(Contact.employee == engine.employee_of(m.user))):
+            contacts.setdefault(c.sender, set()).add(c.request_type)
+        # ponytail: loads every event in the window and filters in engine.py; filter by entity in SQL at scale
+        rows = s.scalars(select(Event).where(Event.ts >= naive_utc(m.date - CHAIN_WINDOW),
+                                             Event.ts <= naive_utc(m.date)))
+        events = [(aware(e.ts), e.entity, e.domain, e.kind) for e in rows]
+        x, info = engine.extract(m.model_dump(), contacts, events)
         r = engine.score(MODEL, x, info)
-        a = Analysis(ts=datetime.now(timezone.utc).replace(tzinfo=None), user=m.user, message_id=m.message_id,
-                     sender=info["sender"], subject=m.subject, body=m.body, score=r["score"], level=r["level"],
-                     result=r, features=x)
+        a = Analysis(ts=naive_utc(datetime.now(timezone.utc)), user=m.user, employee=info["employee"],
+                     message_id=m.message_id, sender=info["sender"], subject=m.subject, body=m.body,
+                     score=r["score"], level=r["level"], result=r, features=x)
         s.add(a)
+        s.flush()
+        if r["level"] == "low":  # only clean emails teach the baseline, so attackers can't train it
+            c = s.scalar(select(Contact).where(Contact.employee == info["employee"], Contact.sender == info["sender"],
+                                               Contact.request_type == info["kind"]))
+            if c:
+                c.n += 1
+            else:
+                s.add(Contact(employee=info["employee"], sender=info["sender"], request_type=info["kind"]))
+        else:
+            s.add_all(Event(ts=naive_utc(m.date), employee=info["employee"], entity=info["sender"],
+                            domain=info["domain"], kind=k, analysis_id=a.id) for k in info["kinds"])
         s.commit()
         return out(a)
+
+
+@app.post("/report")
+def report(r: Report):
+    with Session(db) as s:
+        a = find(s, r.user, r.message_id)
+        if not a:
+            raise HTTPException(404, "analyze the email first")
+        if not a.reported:
+            a.reported = True
+            s.add(Event(ts=naive_utc(datetime.now(timezone.utc)), employee=a.employee, entity=a.sender,
+                        domain=engine.domain_of(a.sender), kind="reported", analysis_id=a.id))
+            s.commit()
+    return {"ok": True}
+
+
+@app.get("/alerts")
+def alerts(limit: int = 100):
+    """Saved alerts for review: High/Critical results and anything a user reported."""
+    with Session(db) as s:
+        rows = s.scalars(select(Analysis).where(Analysis.level.in_(["high", "critical"]) | Analysis.reported)
+                         .order_by(Analysis.id.desc()).limit(min(limit, 500)))
+        return [{"id": a.id, "ts": a.ts, "employee": a.employee, "sender": a.sender, "subject": a.subject,
+                 **out(a)} for a in rows]

@@ -1,13 +1,12 @@
 # BEC-Guard AI
 
 Gmail add-on that scores an opened email for Business Email Compromise risk (0-100) and explains why.
-7th-semester scope: context + content detection, ML score with reasons, shown inside Gmail.
 
 ```
 addon/        Gmail add-on (Apps Script + Card Service). Sends the open email to the backend, shows the card.
-demo-inbox/   Separate Apps Script: inserts proposal test emails 1-4 into a test inbox (normal Gmail can't receive from company.com / cornpany.com).
-backend/      FastAPI. company.py = fictional company + assumptions, engine.py = features/score/reasons,
-              train.py = synthetic data + model, app.py = API + DB, test_app.py = scenarios 1-4.
+demo-inbox/   Separate Apps Script: inserts the 5 proposal test emails into a test inbox (normal Gmail can't receive from company.com / cornpany.com).
+backend/      FastAPI. company.py = fictional company + assumptions, engine.py = features/chain/score/reasons,
+              train.py = synthetic data + model, app.py = API + DB, seed.py = demo baseline, test_app.py = 5 scenarios.
 ```
 
 ## Backend (local)
@@ -16,7 +15,8 @@ backend/      FastAPI. company.py = fictional company + assumptions, engine.py =
 cd backend
 pip install -r requirements.txt
 python train.py          # writes model.joblib, prints precision/recall/F1
-python test_app.py       # proposal scenarios 1-4 end to end
+python test_app.py       # the proposal's 5 scenarios end to end
+python seed.py           # reset DB + demo baseline + simulated CEO login (run before every demo)
 API_KEY=pick-a-long-random-string uvicorn app:app --port 8000
 ngrok http 8000          # Apps Script cannot call localhost; use the https URL ngrok prints
 ```
@@ -28,12 +28,12 @@ ngrok http 8000          # Apps Script cannot call localhost; use the https URL 
 1. script.google.com → New project → paste `addon/Code.gs`. Project Settings → tick "Show appsscript.json" → paste `addon/appsscript.json`.
 2. Project Settings → Script Properties: `API_URL` (ngrok/Render URL, no trailing slash), `API_KEY`.
 3. Deploy → Test deployments → Install. Open Gmail, open any email, click the add-on icon on the right.
-4. Other testers: share the script project with them (Viewer), they do step 3 themselves. Add their Gmail → role in `backend/company.py` `TESTERS`.
+4. Other testers: share the script project with them (Viewer), they do step 3 themselves. Add their Gmail → role in `backend/company.py` `TESTERS` (unlisted users play Ahmed).
 
 ## Demo emails
 
 New Apps Script project → paste `demo-inbox/Seed.gs` + `demo-inbox/appsscript.json` → run `insertScenarios` → allow
-the "unverified app" warning (it is your own script).
+the "unverified app" warning (it is your own script). Run `python seed.py` on the backend the same day.
 
 ## Deploy (Render)
 

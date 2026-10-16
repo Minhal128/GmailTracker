@@ -19,15 +19,23 @@ function onGmailMessage(e) {
       reply_to: m.getReplyTo(),
       subject: m.getSubject(),
       body: m.getPlainBody().slice(0, 100000),
+      date: m.getDate().toISOString(),
     });
-    return resultCard_(r);
+    return resultCard_(r, id);
   } catch (err) {
     console.error(err);
     return simpleCard_('Could not analyze this email right now. ' + esc_(err.message));
   }
 }
 
-function resultCard_(r) {
+function onReport(e) {
+  call_('/report', { message_id: e.parameters.id });
+  return CardService.newActionResponseBuilder()
+    .setNotification(CardService.newNotification().setText('Reported. Thank you.'))
+    .build();
+}
+
+function resultCard_(r, id) {
   const head = CardService.newCardSection().addWidget(CardService.newDecoratedText()
     .setTopLabel('Risk score (indicator, not proof)')
     .setText(`<font color="${COLORS[r.level]}"><b>${r.level.toUpperCase()} BEC RISK</b></font>  ${r.score}/100`)
@@ -35,11 +43,19 @@ function resultCard_(r) {
   // Reasons can contain attacker-controlled text (display names, domains), so always escape.
   const why = CardService.newCardSection().setHeader('Why this score?');
   r.reasons.forEach((t) => why.addWidget(CardService.newTextParagraph().setText('• ' + esc_(t))));
+  if (r.chain.length) {
+    why.addWidget(CardService.newTextParagraph().setText('<b>Attack chain:</b> ' + r.chain.map(esc_).join(' → ')));
+  }
   why.addWidget(CardService.newTextParagraph().setText('<b>Recommended action:</b> ' + esc_(r.action)));
+  const report = CardService.newTextButton()
+    .setText(r.reported ? 'Reported' : 'Report suspicious')
+    .setDisabled(r.reported)
+    .setOnClickAction(CardService.newAction().setFunctionName('onReport').setParameters({ id: id }));
   return CardService.newCardBuilder()
     .setHeader(CardService.newCardHeader().setTitle('BEC-Guard AI'))
     .addSection(head)
     .addSection(why)
+    .addSection(CardService.newCardSection().addWidget(report))
     .build();
 }
 

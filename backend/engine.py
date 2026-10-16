@@ -1,14 +1,17 @@
-"""Context + content features and the explainable score. Pure functions: app.py only stores the result."""
+"""Context + behavior + attack-chain features and the explainable score.
+Pure functions: app.py loads the employee's contacts and recent events, this file decides."""
 import re
 from difflib import SequenceMatcher
 from email.utils import parseaddr
 
 import numpy as np
 
-from company import KNOWN_DOMAINS, NORMAL_PAYMENT, PEOPLE, TESTERS
+from company import (CHAIN_WINDOW, COMPANY_DOMAIN, DEFAULT_EMPLOYEE, KNOWN_DOMAINS, NORMAL_PAYMENT, PEOPLE, PKT,
+                     TESTERS, WORK_HOURS)
 
-FEATURES = ["new_sender", "lookalike_domain", "display_name_spoof", "reply_to_mismatch",
-            "payment_request", "bank_change", "urgency", "secrecy", "credential_request", "amount_above_normal"]
+FEATURES = ["new_sender", "lookalike_domain", "display_name_spoof", "reply_to_mismatch", "off_hours",
+            "payment_request", "bank_change", "urgency", "secrecy", "credential_request",
+            "amount_above_normal", "unusual_request_for_sender", "payment_to_non_finance", "prior_events"]
 
 # ponytail: keyword lexicons are the v1 NLP layer; swap in a trained text model (TF-IDF/embeddings) later
 LEXICON = {k: re.compile(v, re.I) for k, v in {
@@ -23,27 +26,39 @@ HOMOGLYPHS = [("rn", "m"), ("vv", "w"), ("0", "o"), ("1", "l"), ("l", "i")]
 NAMES = {name.lower(): addr for addr, (name, _) in PEOPLE.items()}
 
 REASONS = {
-    "new_sender": "Sender is not a known company contact",
+    "new_sender": "Sender is outside your normal contacts",
     "lookalike_domain": "Sender domain {domain} closely resembles the known domain {lookalike_of}",
     "display_name_spoof": "The name '{display}' belongs to {spoof_of}, but this email came from a different address",
     "reply_to_mismatch": "Replies will go to a different address ({reply_to})",
+    "off_hours": "Sent at an unusual time ({time} PKT)",
     "payment_request": "Asks for a payment or money transfer",
     "bank_change": "Asks to use a new or changed bank account",
     "urgency": "Uses urgent language",
     "secrecy": "Asks for secrecy or to avoid checking with anyone",
     "credential_request": "Asks for a password, login or code",
     "amount_above_normal": "Amount Rs. {amount:,} is above the normal range (Rs. {lo:,}-{hi:,})",
+    "unusual_request_for_sender": "This sender has never sent you a {request_type} request before",
+    "payment_to_non_finance": "Payment requests normally go to the finance manager",
+    "prior_events": "Linked to {n_prior} earlier suspicious event(s)",
 }
+LABELS = {"suspicious_login": "Suspicious login", "new_sender": "New sender", "impersonation": "Impersonation",
+          "payment": "Payment request", "bank_change": "Bank-detail change", "credential": "Credential request",
+          "reported": "Reported by user"}
 ACTIONS = {
     "low": "No action needed.",
     "medium": "Be careful. Check the sender's address before you reply.",
     "high": "Verify the request through a separate, trusted channel before taking any action.",
-    "critical": "Do not pay or share anything. Call the person on a known number to confirm.",
+    "critical": "Do not pay or share anything. Call the person on a known number and report this email.",
 }
 
 
 def identity(addr):
     return TESTERS.get(addr.lower(), addr.lower())
+
+
+def employee_of(user):
+    e = identity(user)
+    return e if e in PEOPLE else DEFAULT_EMPLOYEE
 
 
 def domain_of(addr):
@@ -66,27 +81,49 @@ def amount(text):
     return max((int(v) for v in (re.sub(r"\D", "", a or b) for a, b in AMOUNT.findall(text)) if v), default=0)
 
 
-def extract(mail):
-    """mail: sender (raw From header), reply_to, subject, body.
-    Returns (feature dict, info dict used to fill in the reasons)."""
+def extract(mail, contacts, events):
+    """mail: user, sender (raw From header), reply_to, subject, body, date (aware datetime).
+    contacts: {sender address: set of request types} this employee normally receives.
+    events: [(ts, entity, domain, kind)] around the email's date.
+    Returns (feature dict, info dict used for reasons and for saving events)."""
+    employee = employee_of(mail["user"])
     display, raw_addr = parseaddr(mail["sender"])
     sender = identity(raw_addr)
     domain = domain_of(sender)
     reply_to = parseaddr(mail.get("reply_to") or "")[1].lower()
     text = f"{mail.get('subject', '')}\n{mail.get('body', '')}"
+    hits = {k: bool(rx.search(text)) for k, rx in LEXICON.items()}
+    request_type = ("credential" if hits["credential_request"] else "bank_change" if hits["bank_change"]
+                    else "payment" if hits["payment_request"] else "general")
     spoof_of = next((a for n, a in NAMES.items() if n in display.lower()), None)
+    local = mail["date"].astimezone(PKT)
     amt = amount(text)
+    at = mail["date"]
+    external = domain != COMPANY_DOMAIN
+    prior = sorted(e for e in events if at - CHAIN_WINDOW <= e[0] <= at
+                   and (e[1] in (employee, sender) or (external and e[2] == domain)))
+    known = sender in contacts
+
     x = {
-        # ponytail: "known" = in the company directory; a learned per-employee contact list replaces this later
-        "new_sender": sender not in PEOPLE,
+        "new_sender": not known,
         "lookalike_domain": lookalike(domain) is not None,
         "display_name_spoof": spoof_of is not None and spoof_of != sender,
         "reply_to_mismatch": bool(reply_to) and domain_of(identity(reply_to)) != domain,
-        **{k: bool(rx.search(text)) for k, rx in LEXICON.items()},
+        "off_hours": not WORK_HOURS[0] <= local.hour < WORK_HOURS[1],
+        **hits,
         "amount_above_normal": amt > NORMAL_PAYMENT[1],
+        "unusual_request_for_sender": known and request_type != "general" and request_type not in contacts[sender],
+        "payment_to_non_finance": request_type in ("payment", "bank_change")
+                                  and PEOPLE.get(employee, ("", "employee"))[1] != "finance",
+        "prior_events": min(len(prior), 3),
     }
-    info = dict(sender=sender, domain=domain, display=display, reply_to=reply_to, lookalike_of=lookalike(domain),
-                spoof_of=spoof_of, amount=amt, lo=NORMAL_PAYMENT[0], hi=NORMAL_PAYMENT[1])
+    kinds = (["new_sender"] * x["new_sender"] + ["impersonation"] * (x["lookalike_domain"] or x["display_name_spoof"])
+             + [request_type] * (request_type != "general"))
+    info = dict(employee=employee, sender=sender, domain=domain, display=display, reply_to=reply_to,
+                request_type=request_type.replace("_", "-"), kind=request_type, kinds=kinds,
+                lookalike_of=lookalike(domain), spoof_of=spoof_of, time=local.strftime("%I:%M %p"),
+                amount=amt, lo=NORMAL_PAYMENT[0], hi=NORMAL_PAYMENT[1], n_prior=len(prior),
+                chain=[LABELS[e[3]] for e in prior] + [LABELS[k] for k in kinds])
     return {k: float(v) for k, v in x.items()}, info
 
 
@@ -97,14 +134,17 @@ def vector(x):
 def score(bundle, x, info):
     """bundle = {"model": fitted LogisticRegression, "mean": training feature means}."""
     v = vector(x)
-    s = round(bundle["model"].predict_proba(v)[0, 1] * 100)
+    p = bundle["model"].predict_proba(v)[0, 1]
+    s = round(p * 100)
     level = "low" if s <= 30 else "medium" if s <= 60 else "high" if s <= 80 else "critical"
     # ponytail: for a linear model coef*(x - mean) IS the SHAP value (what shap.LinearExplainer returns);
     # switch to shap.TreeExplainer if the final model is XGBoost
     phi = bundle["model"].coef_[0] * (v[0] - bundle["mean"])
-    top = sorted((p, f) for f, p, xv in zip(FEATURES, phi, v[0]) if xv > 0 and p > 0)[::-1]
+    top = sorted((p_, f) for f, p_, xv in zip(FEATURES, phi, v[0]) if xv > 0 and p_ > 0)[::-1]
+    chain = [c for i, c in enumerate(info["chain"]) if i == 0 or c != info["chain"][i - 1]]
     return {
         "score": s, "level": level, "action": ACTIONS[level],
         "reasons": [REASONS[f].format(**info) for _, f in top[:6]] or ["No risk signals found"],
-        "shap": {f: round(float(p), 3) for f, p in zip(FEATURES, phi)},
+        "chain": chain if level != "low" and len(chain) > 1 else [],
+        "shap": {f: round(float(p_), 3) for f, p_ in zip(FEATURES, phi)},
     }
